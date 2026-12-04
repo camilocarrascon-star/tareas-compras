@@ -631,6 +631,10 @@ VIEWS.config = () => `<div>${backBtn('mas')}</div><h1>Configuración</h1>
   <div class="mut small">${META.url ? 'Configurada. ' + (META.lastSync ? 'Última: ' + new Date(META.lastSync).toLocaleString('es-CL') : 'Aún sin sincronizar.') : 'No configurada. Toca "Configurar" para pegar la dirección del script de Google y la clave.'}</div>
   ${META.url && META.status === 'err' && META.lastError ? `<div class="warnbox"><b>Último error:</b> ${esc(META.lastError)}</div>` : ''}
   <div class="row wrap" style="margin-top:8px"><button class="ghost" data-act="sync-cfg">Configurar</button><button class="primary" data-act="sync-now">Sincronizar ahora</button></div></div>
+  <div class="card"><h3>Actualización de la app</h3>
+  <div class="mut small" id="ver">Versión de la app: ...</div>
+  <div class="mut small">La app busca sola la versión nueva cada vez que la abres. Si algo se ve desactualizado, usa el botón.</div>
+  <button class="ghost" style="margin-top:8px" data-act="app-update">Forzar actualización</button></div>
   <div class="card"><h3>Respaldo</h3><div class="row wrap" style="margin-top:8px"><button class="ghost" data-act="export">Exportar JSON</button><button class="ghost" data-act="import">Importar JSON</button></div>
   <input type="file" id="impfile" accept="application/json" hidden></div>`;
 
@@ -644,8 +648,20 @@ function render() {
   const n = computeAlerts().length, badge = $('#badge');
   badge.hidden = !n; badge.textContent = n;
   const dot = $('#syncdot'); dot.className = META.status || '';
+  if (S.view === 'config') mostrarVersion();
 }
 function go(view, param) { S.view = view; S.param = param ?? null; render(); window.scrollTo(0, 0); }
+
+// Muestra la versión instalada (el número VERSION del archivo sw.js).
+function mostrarVersion() {
+  const el = $('#ver');
+  if (!el) return;
+  if (!window.caches) { el.textContent = 'Versión de la app: no disponible en este navegador'; return; }
+  caches.keys().then(ks => {
+    const nums = ks.filter(k => k.startsWith('compras-v')).map(k => Number(k.slice(9))).filter(n => !isNaN(n));
+    el.textContent = nums.length ? `Versión de la app: ${Math.max(...nums)}` : 'Versión de la app: aún sin instalar (ábrela con internet)';
+  });
+}
 
 /* ---------- Acciones ---------- */
 const ACT = {};
@@ -723,6 +739,7 @@ function priceFields(withLink) {
     { k: 'otrosDetalle', label: 'Detalle de otros costos' },
     { k: 'plazoEntrega', label: 'Plazo de entrega' },
     { k: 'disponible', label: 'Hay stock', type: 'check' });
+  if (withLink) f.push({ k: 'otra', label: 'Después de guardar, agregar otra tienda para este producto', type: 'check' });
   return nonneg(f);
 }
 function makePrice(link, v) {
@@ -746,6 +763,7 @@ ACT['offer-new'] = prodId => {
     if (!tiendaId) { alert('Elige una tienda o escribe una nueva.'); return false; }
     const link = { id: uid(), productoId: prodId, tiendaId, url: v.url, variante: v.variante, contenidoPack: v.contenidoPack, unidadPack: v.unidadPack, estadoLink: 'ok', eliminado: 0 };
     save('Links', link); save('Precios', makePrice(link, v));
+    if (v.otra) setTimeout(() => ACT['offer-new'](prodId), 80); // productos con varias tiendas (por ejemplo, ropa)
   });
 };
 ACT['price-new'] = linkId => {
@@ -1029,7 +1047,7 @@ ACT['alert-dismiss'] = (key, b) => {
   save('Alertas', a); render();
 };
 
-/* Configuración, respaldo */
+/* Configuración, respaldo, actualización */
 ACT['cfg-edit'] = () => formModal('Reglas de precios y alertas', nonneg([
   { k: 'comuna', label: 'Comuna de despacho' },
   { k: 'diasSinActualizar', label: 'Avisar si no hay precio nuevo en (días)', type: 'num' },
@@ -1050,6 +1068,15 @@ ACT['sync-cfg'] = () => formModal('Sincronización', [
   }
   META.url = v.url; META.token = v.token; persistMeta(); sync(true);
 }, 'Guardar y sincronizar');
+ACT['app-update'] = async () => {
+  if (!confirm('Se descargará la última versión de la app. Tus datos no se borran. ¿Continuar?')) return;
+  try {
+    await Promise.all(['index.html', 'app.js', 'schema.js', 'styles.css', 'sw.js'].map(f => fetch(f, { cache: 'reload' })));
+    if ('serviceWorker' in navigator) await Promise.all((await navigator.serviceWorker.getRegistrations()).map(r => r.unregister()));
+    if (window.caches) await Promise.all((await caches.keys()).map(k => caches.delete(k)));
+  } catch (e) { console.error(e); }
+  location.reload();
+};
 ACT.export = () => {
   const blob = new Blob([JSON.stringify(DB, null, 1)], { type: 'application/json' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `compras-respaldo-${today()}.json`; a.click();
@@ -1154,5 +1181,18 @@ window.addEventListener('online', () => sync());
 /* ---------- Inicio ---------- */
 load();
 render();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
+if ('serviceWorker' in navigator) {
+  // Actualización automática: al abrir la app (o volver a ella) busca la versión nueva y, si hay, se recarga sola.
+  const teniaControl = !!navigator.serviceWorker.controller;
+  let recargado = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!teniaControl || recargado) return;              // primera instalación: no hace falta recargar
+    if (document.querySelector('dialog[open]')) return;  // no interrumpe un formulario abierto
+    recargado = true; location.reload();
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => reg.update()).catch(() => { });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => { });
+  });
+}
 sync();
