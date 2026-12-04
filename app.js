@@ -331,9 +331,14 @@ VIEWS.inicio = () => {
   const sec = (t, items, vacio) => `<h2>${t}</h2>` + (items.length ? items.slice(0, 5).map(alertRow).join('') : `<div class="mut small">${vacio}</div>`);
   const vig = live('Productos').filter(p => p.estado === 'vigilando').length;
   const despacho = `Despacho a ${esc(cfg('comuna'))}`;
-  const syncBox = META.url
-    ? `<div class="mut small">${META.lastSync ? 'Sincronizado ' + esc(new Date(META.lastSync).toLocaleString('es-CL', { dateStyle: 'short', timeStyle: 'short' })) : 'Aún sin sincronizar'} · ${despacho}</div>`
-    : `<div class="warnbox" data-act="nav" data-id="config" style="cursor:pointer">Sincronización no configurada: tus datos están solo en este dispositivo. Toca aquí para configurarla.</div><div class="mut small" style="margin-top:6px">${despacho}</div>`;
+  let syncBox;
+  if (!META.url) {
+    syncBox = `<div class="warnbox" data-act="nav" data-id="config" style="cursor:pointer">Sincronización no configurada: tus datos están solo en este dispositivo. Toca aquí para configurarla.</div><div class="mut small" style="margin-top:6px">${despacho}</div>`;
+  } else if (META.status === 'err' && META.lastError) {
+    syncBox = `<div class="warnbox" data-act="nav" data-id="config" style="cursor:pointer"><b>La sincronización falló.</b> ${esc(META.lastError)}</div><div class="mut small" style="margin-top:6px">${despacho}</div>`;
+  } else {
+    syncBox = `<div class="mut small">${META.lastSync ? 'Sincronizado ' + esc(new Date(META.lastSync).toLocaleString('es-CL', { dateStyle: 'short', timeStyle: 'short' })) : 'Aún sin sincronizar'} · ${despacho}</div>`;
+  }
   return `<div class="grid2">
       <div class="card"><div class="price">${vig}</div><div class="mut small">productos vigilando</div></div>
       <div class="card click" data-act="nav" data-id="alertas"><div class="price">${al.length}</div><div class="mut small">alertas pendientes</div></div>
@@ -484,9 +489,9 @@ VIEWS.lista = () => {
     <button class="primary" data-act="list-add" data-id="${l.id}">+ Agregar productos</button>`;
 };
 
-/* ----- Tareas: lista rápida y tareas planificadas ----- */
+/* ----- Tareas: tareas rápidas y tareas planificadas ----- */
 VIEWS.tareas = () => {
-  const seg = `<div class="seg"><button data-act="ttab" data-id="rapida" class="${S.ttab === 'rapida' ? 'on' : ''}">Lista rápida</button><button data-act="ttab" data-id="plan" class="${S.ttab === 'plan' ? 'on' : ''}">Planificadas</button></div>`;
+  const seg = `<div class="seg"><button data-act="ttab" data-id="rapida" class="${S.ttab === 'rapida' ? 'on' : ''}">Tareas rápidas</button><button data-act="ttab" data-id="plan" class="${S.ttab === 'plan' ? 'on' : ''}">Planificadas</button></div>`;
   return seg + (S.ttab === 'plan' ? viewPlan() : viewRapida());
 };
 
@@ -624,6 +629,7 @@ VIEWS.config = () => `<div>${backBtn('mas')}</div><h1>Configuración</h1>
   <button class="ghost" style="margin-top:8px" data-act="cfg-edit">Editar reglas</button></div>
   <div class="card"><h3>Sincronización con Google Sheets</h3>
   <div class="mut small">${META.url ? 'Configurada. ' + (META.lastSync ? 'Última: ' + new Date(META.lastSync).toLocaleString('es-CL') : 'Aún sin sincronizar.') : 'No configurada. Toca "Configurar" para pegar la dirección del script de Google y la clave.'}</div>
+  ${META.url && META.status === 'err' && META.lastError ? `<div class="warnbox"><b>Último error:</b> ${esc(META.lastError)}</div>` : ''}
   <div class="row wrap" style="margin-top:8px"><button class="ghost" data-act="sync-cfg">Configurar</button><button class="primary" data-act="sync-now">Sincronizar ahora</button></div></div>
   <div class="card"><h3>Respaldo</h3><div class="row wrap" style="margin-top:8px"><button class="ghost" data-act="export">Exportar JSON</button><button class="ghost" data-act="import">Importar JSON</button></div>
   <input type="file" id="impfile" accept="application/json" hidden></div>`;
@@ -899,7 +905,7 @@ ACT['item-store'] = id => {
   ]), i, v => { save('ListaItems', { ...i, ...v }); });
 };
 
-/* Tareas: pestaña y lista rápida */
+/* Tareas: pestañas y tareas rápidas */
 ACT.ttab = id => { S.ttab = id; render(); };
 ACT['t-filtro'] = () => { S.tFiltro = !S.tFiltro; render(); };
 ACT['t-limpiar'] = () => { S.tcat = ''; S.tprio = ''; render(); };
@@ -1042,7 +1048,7 @@ ACT['sync-cfg'] = () => formModal('Sincronización', [
     alert('Esa dirección no es la del script de Google. Debe empezar con https://script.google.com/ y terminar en /exec.');
     return false;
   }
-  META.url = v.url; META.token = v.token; persistMeta(); sync();
+  META.url = v.url; META.token = v.token; persistMeta(); sync(true);
 }, 'Guardar y sincronizar');
 ACT.export = () => {
   const blob = new Blob([JSON.stringify(DB, null, 1)], { type: 'application/json' });
@@ -1063,18 +1069,29 @@ function coerce(t, r) {
   return o;
 }
 let syncing = false, syncTimer = null;
-function scheduleSync() { clearTimeout(syncTimer); if (META.url) syncTimer = setTimeout(sync, 4000); }
+function scheduleSync() { clearTimeout(syncTimer); if (META.url) syncTimer = setTimeout(() => sync(), 4000); }
 function setStatus(s) { META.status = s; persistMeta(); const d = $('#syncdot'); if (d) d.className = s; }
-async function sync() {
+// Convierte el error técnico en un mensaje que se entienda.
+function friendlyErr(e) {
+  const m = String((e && e.message) || e || '');
+  if (m === 'NET') return 'No se pudo conectar con el script de Google. Revisa tu conexión, que la dirección sea la que termina en /exec y que la implementación tenga acceso "Cualquier persona".';
+  if (m === 'LOGIN') return 'El script no respondió con datos (probablemente pide iniciar sesión). En Apps Script, en Implementar > Administrar implementaciones, deja el acceso en "Cualquier persona" y elige "Nueva versión".';
+  if (e && e.server) return /token/i.test(m) ? 'La clave no coincide con la propiedad TOKEN del script. Revisa que sean idénticas, sin espacios.' : 'El script respondió: ' + m;
+  return 'Error dentro de la app: ' + m;
+}
+async function sync(manual) {
   if (!META.url || !META.token || syncing) return;
   if (!navigator.onLine) return setStatus('');
   syncing = true; setStatus('busy');
   try {
     const changes = [];
     SHEETS.forEach(t => DB[t].forEach(r => { if (r._d) changes.push({ sheet: t, rec: strip(t, r) }); }));
-    const res = await fetch(META.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ token: META.token, since: META.since || '', changes }) });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'error');
+    let data;
+    try {
+      const res = await fetch(META.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ token: META.token, since: META.since || '', changes }) });
+      data = await res.json();
+    } catch (e) { throw new Error(e instanceof SyntaxError ? 'LOGIN' : 'NET'); }
+    if (!data.ok) throw Object.assign(new Error(data.error || 'error'), { server: true });
     const sentKeys = new Set(changes.map(c => c.sheet + '|' + c.rec[KEY(c.sheet)] + '|' + c.rec.updatedAt));
     SHEETS.forEach(t => DB[t].forEach(r => { if (r._d && sentKeys.has(t + '|' + r[KEY(t)] + '|' + r.updatedAt)) delete r._d; }));
     SHEETS.forEach(t => (data.records[t] || []).forEach(inc => {
@@ -1083,13 +1100,19 @@ async function sync() {
     }));
     META.since = new Date(new Date(data.serverTime).getTime() - 10 * 60000).toISOString();
     META.lastSync = new Date().toISOString();
+    delete META.lastError;
     persist(); setStatus('ok');
-  } catch (e) { console.error(e); setStatus('err'); }
+  } catch (e) {
+    console.error(e);
+    META.lastError = friendlyErr(e);
+    setStatus('err');
+    if (manual) alert(META.lastError);
+  }
   syncing = false; render();
 }
 ACT['sync-now'] = () => {
   if (!META.url) return go('config');
-  sync();
+  sync(true);
 };
 
 /* ---------- Eventos ---------- */
@@ -1126,7 +1149,7 @@ document.addEventListener('toggle', e => {
   if (e.target.id === 'tdone') S.tOpen = e.target.open;
   if (e.target.id === 'revdet') S.revOpen = e.target.open;
 }, true);
-window.addEventListener('online', sync);
+window.addEventListener('online', () => sync());
 
 /* ---------- Inicio ---------- */
 load();
