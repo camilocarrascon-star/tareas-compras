@@ -174,6 +174,8 @@ const cmpTarea = (a, b) =>
   (a.fechaLimite || '9999').localeCompare(b.fechaLimite || '9999')
   || ((PRIO_ORD[a.prioridad] ?? 1) - (PRIO_ORD[b.prioridad] ?? 1))
   || String(a.titulo).localeCompare(String(b.titulo));
+// Subtareas de una tarea, en el orden en que se crearon (el id empieza con la hora de creación).
+const subsOfT = id => live('Tareas').filter(s => s.padreId === id).sort((a, b) => a.id < b.id ? -1 : 1);
 
 /* ---------- Alertas (se calculan al vuelo) ---------- */
 function computeAlerts() {
@@ -200,7 +202,7 @@ function computeAlerts() {
     if (p && !p.eliminado) out.push({ key: `link:${l.id}`, tipo: 'link', prodId: p.id,
       texto: `${p.nombre} en ${t ? t.nombre : 'tienda'}: link ${l.estadoLink}` });
   });
-  live('Tareas').filter(t => t.estado !== 'hecha' && t.fechaLimite && t.fechaLimite <= hoy).sort(cmpTarea).forEach(t => {
+  live('Tareas').filter(t => !t.padreId && t.estado !== 'hecha' && t.fechaLimite && t.fechaLimite <= hoy).sort(cmpTarea).forEach(t => {
     const d = daysBetween(t.fechaLimite, hoy), cat = tcatName(t.categoriaId);
     out.push({ key: `tarea:${t.id}`, tipo: 'tarea', tareaId: t.id,
       texto: `${t.titulo}: ${d > 0 ? 'atrasada hace ' + d + (d === 1 ? ' día' : ' días') : 'vence hoy'}${cat ? ' (' + cat + ')' : ''}` });
@@ -290,7 +292,7 @@ function formModal(title, fields, vals, cb, submitLabel) {
 
 /* ---------- Estado de vista ---------- */
 const S = { view: 'inicio', param: null, q: '', fcat: '', ttab: 'rapida', tcat: '', tprio: '', rOpen: false, tOpen: false, tFiltro: false, revOpen: false };
-const TITLES = { inicio: 'Inicio', productos: 'Productos', producto: 'Producto', listas: 'Listas de compra', lista: 'Lista', tareas: 'Tareas', tcategorias: 'Categorías de tareas', alertas: 'Alertas', mas: 'Más', categorias: 'Categorías', tiendas: 'Tiendas', config: 'Configuración' };
+const TITLES = { inicio: 'Inicio', productos: 'Productos en Búsqueda', producto: 'Producto', listas: 'Listas de Compras', lista: 'Lista', tareas: 'Tareas', tcategorias: 'Categorías de tareas', alertas: 'Alertas', mas: 'Más', categorias: 'Categorías', tiendas: 'Tiendas', config: 'Configuración' };
 const NAVMAP = { producto: 'productos', lista: 'listas', tcategorias: 'tareas', categorias: 'mas', tiendas: 'mas', config: 'mas' };
 
 function pill(txt, cls) { return `<span class="pill ${cls || ''}">${esc(txt)}</span>`; }
@@ -416,7 +418,7 @@ function offerCard(o, cat) {
 
 VIEWS.listas = () => {
   const ls = live('Listas').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  return `<div class="row between"><h1>Listas</h1><button class="primary" data-act="list-new">+ Nueva</button></div>` +
+  return `<div class="row between"><h1>Listas de Compras</h1><button class="primary" data-act="list-new">+ Nueva</button></div>` +
     (ls.length ? ls.map(l => {
       const items = live('ListaItems').filter(i => i.listaId === l.id);
       const done = items.filter(i => i.comprado).length;
@@ -427,6 +429,10 @@ VIEWS.listas = () => {
 function listGroups(listId) {
   const groups = {};
   live('ListaItems').filter(i => i.listaId === listId).forEach(i => {
+    if (!i.productoId) { // producto aparte, que no está en el módulo Productos
+      (groups._otros = groups._otros || { tienda: null, otros: true, items: [] }).items.push({ i, prod: null, o: null });
+      return;
+    }
     const prod = rec('Productos', i.productoId);
     if (!prod || prod.eliminado) return;
     const offs = offersOf(i.productoId).filter(o => o.price && o.price.disponible);
@@ -436,12 +442,23 @@ function listGroups(listId) {
   });
   return groups;
 }
+function listRow({ i, prod, o }) {
+  const nombre = prod ? prod.nombre : i.nombre;
+  const label = `<label class="inl" style="margin:0;flex:1"><input type="checkbox" data-act="item-toggle" data-id="${i.id}" ${i.comprado ? 'checked' : ''}> <span style="${i.comprado ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(nombre)} × ${i.cantidad}</span></label>`;
+  if (!prod) return `<div class="row between" style="padding:6px 0;border-bottom:1px solid var(--line)">${label}
+    <button class="mini" data-act="item-edit" data-id="${i.id}">editar</button><button class="mini danger" data-act="item-del" data-id="${i.id}">x</button></div>`;
+  return `<div class="row between" style="padding:6px 0;border-bottom:1px solid var(--line)">${label}
+    <span class="small">${o ? money(o.price.precioContado * i.cantidad) : '-'}</span>
+    ${o ? '' : `<button class="mini" data-act="offer-new" data-id="${prod.id}">+ precio</button>`}
+    <button class="mini" data-act="item-store" data-id="${i.id}">tienda</button><button class="mini danger" data-act="item-del" data-id="${i.id}">x</button></div>`;
+}
 VIEWS.lista = () => {
   const l = rec('Listas', S.param);
   if (!l || l.eliminado) return '<div class="empty">Lista no encontrada.</div>';
-  const groups = listGroups(l.id);
+  const groups = Object.values(listGroups(l.id)).sort((a, b) => (a.otros ? 1 : 0) - (b.otros ? 1 : 0));
   let grand = 0, grandRetiro = 0, retiroOk = true;
-  const html = Object.values(groups).map(g => {
+  const html = groups.map(g => {
+    if (g.otros) return `<div class="card"><div class="row between"><h3>Otros</h3><span class="mut small">fuera de Productos, sin precio</span></div>${g.items.map(listRow).join('')}</div>`;
     let sub = 0, otros = 0, allRet = true, env = null, umbral = null;
     g.items.forEach(({ i, o }) => {
       if (!o) return;
@@ -455,11 +472,7 @@ VIEWS.lista = () => {
     const falta = umbral != null && !free ? umbral - sub : 0;
     grand += sub + otros + envio; grandRetiro += sub + otros; if (!allRet) retiroOk = false;
     return `<div class="card"><div class="row between"><h3>${esc(g.tienda ? g.tienda.nombre : 'Sin precio')}</h3><b>${money(sub + otros + envio)}</b></div>
-      ${g.items.map(({ i, prod, o }) => `<div class="row between" style="padding:6px 0;border-bottom:1px solid var(--line)">
-        <label class="inl" style="margin:0;flex:1"><input type="checkbox" data-act="item-toggle" data-id="${i.id}" ${i.comprado ? 'checked' : ''}> <span style="${i.comprado ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(prod.nombre)} × ${i.cantidad}</span></label>
-        <span class="small">${o ? money(o.price.precioContado * i.cantidad) : '-'}</span>
-        ${o ? '' : `<button class="mini" data-act="offer-new" data-id="${prod.id}">+ precio</button>`}
-        <button class="mini" data-act="item-store" data-id="${i.id}">tienda</button><button class="mini danger" data-act="item-del" data-id="${i.id}">x</button></div>`).join('')}
+      ${g.items.map(listRow).join('')}
       ${g.tienda ? `<div class="mut small" style="margin-top:6px">Envío: ${free ? 'gratis' : (env == null ? 'por cotizar' : money(env))}${allRet ? ' · retiro en tienda disponible (sin envío)' : ''}</div>` : ''}
       ${falta > 0 ? `<div class="warnbox">Te faltan ${money(falta)} para envío gratis en ${esc(g.tienda.nombre)}. ¿Agregar otro producto de esta tienda?</div>` : ''}</div>`;
   }).join('');
@@ -479,16 +492,28 @@ VIEWS.tareas = () => {
 
 function viewRapida() {
   const all = live('Rapidas');
-  const pend = all.filter(r => !r.hecho).sort((a, b) => (b.orden || 0) - (a.orden || 0));
-  const done = all.filter(r => r.hecho).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const row = r => `<div class="row between" style="padding:8px 0;border-bottom:1px solid var(--line)">
-    <label class="inl" style="margin:0;flex:1"><input type="checkbox" data-act="rapida-toggle" data-id="${r.id}" ${r.hecho ? 'checked' : ''}> <span style="${r.hecho ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(r.texto)}</span></label>
+  const tops = all.filter(r => !r.padreId);
+  const pend = tops.filter(r => !r.hecho).sort((a, b) => (b.orden || 0) - (a.orden || 0));
+  const done = tops.filter(r => r.hecho).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const subsOf = id => all.filter(r => r.padreId === id).sort((a, b) => (a.orden || 0) - (b.orden || 0));
+  const line = (r, sub, prog) => `<div class="row between" style="${sub ? 'margin-left:30px;padding-top:6px' : ''}">
+    <label class="inl" style="margin:0;flex:1"><input type="checkbox" data-act="rapida-toggle" data-id="${r.id}" ${r.hecho ? 'checked' : ''}> <span style="${r.hecho ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(r.texto)}${prog ? ` <span class="mut small">(${prog})</span>` : ''}</span></label>
+    ${sub ? '' : `<button class="mini" data-act="rsub-new" data-id="${r.id}">+ sub</button>`}
     <button class="mini" data-act="rapida-edit" data-id="${r.id}">editar</button><button class="mini danger" data-act="rapida-del" data-id="${r.id}">x</button></div>`;
+  const item = r => {
+    const subs = subsOf(r.id), nd = subs.filter(s => s.hecho).length;
+    return `<div style="padding:8px 0;border-bottom:1px solid var(--line)">${line(r, false, subs.length ? nd + '/' + subs.length : '')}${subs.map(s => line(s, true, '')).join('')}</div>`;
+  };
   return `<div class="row" style="margin:10px 0"><input id="rq" placeholder="Agregar algo rápido" autocomplete="off"><button class="primary" data-act="rapida-add">+</button></div>
-    <div class="card" style="padding:4px 12px">${pend.length ? pend.map(row).join('') : '<div class="empty">Nada pendiente.</div>'}</div>
-    ${done.length ? `<details id="rdone" ${S.rOpen ? 'open' : ''}><summary>Hechas (${done.length})</summary><div class="card" style="padding:4px 12px;margin-top:6px">${done.map(row).join('')}</div><button class="mini danger" data-act="rapida-clean">Limpiar hechas</button></details>` : ''}`;
+    <div class="card" style="padding:4px 12px">${pend.length ? pend.map(item).join('') : '<div class="empty">Nada pendiente.</div>'}</div>
+    ${done.length ? `<details id="rdone" ${S.rOpen ? 'open' : ''}><summary>Hechas (${done.length})</summary><div class="card" style="padding:4px 12px;margin-top:6px">${done.map(item).join('')}</div><button class="mini danger" data-act="rapida-clean">Limpiar hechas</button></details>` : ''}`;
 }
 
+function subRowT(s) {
+  const hs = s.estado === 'hecha';
+  return `<div class="row subrow"><label class="inl" style="margin:0;flex:1"><input type="checkbox" data-act="tarea-toggle" data-id="${s.id}" ${hs ? 'checked' : ''}> <span class="${hs ? 'subdone' : ''}">${esc(s.titulo)}</span></label>
+    <button class="mini" data-act="tsub-edit" data-id="${s.id}">editar</button><button class="mini danger" data-act="tarea-del" data-id="${s.id}">x</button></div>`;
+}
 function tareaCard(t) {
   const est = tareaEstado(t), hecha = t.estado === 'hecha';
   const cat = tcatName(t.categoriaId) || 'Sin categoría';
@@ -497,6 +522,7 @@ function tareaCard(t) {
   if (!hecha && est === 'atrasada') fechaTxt += ` (hace ${daysBetween(t.fechaLimite, today())} d)`;
   if (!hecha && est === 'hoy') fechaTxt += ' (hoy)';
   const fechaCls = hecha ? '' : (est === 'atrasada' ? 'bad' : (est === 'hoy' ? 'warn' : ''));
+  const subs = subsOfT(t.id), nd = subs.filter(s => s.estado === 'hecha').length;
   return `<div class="card tarea ${hecha ? 'done' : ''}">
     <div class="row" style="align-items:flex-start"><input type="checkbox" data-act="tarea-toggle" data-id="${t.id}" ${hecha ? 'checked' : ''} aria-label="Hecha">
       <div style="flex:1">
@@ -506,15 +532,17 @@ function tareaCard(t) {
           <button class="tcat" data-act="tarea-cat" data-id="${t.id}">${esc(cat)}</button>
           <button class="prio-${pr}" data-act="tarea-prio" data-id="${t.id}">${PRIO_LABEL[pr]}</button>
           <button class="tdate ${fechaCls}" data-act="tarea-fecha" data-id="${t.id}">${esc(fechaTxt)}</button>
+          ${subs.length ? `<span class="mut small">${nd}/${subs.length} subtareas</span>` : ''}
         </div>
+        ${subs.length ? `<div class="subs">${subs.map(subRowT).join('')}</div>` : ''}
         ${hecha && t.fechaHecha ? `<div class="mut small" style="margin-top:4px">Hecha el ${esc(fechaCorta(t.fechaHecha))}</div>` : ''}
       </div></div>
-    <div class="row end" style="margin-top:6px"><button class="mini" data-act="tarea-edit" data-id="${t.id}">Editar</button><button class="mini danger" data-act="tarea-del" data-id="${t.id}">x</button></div></div>`;
+    <div class="row end" style="margin-top:6px"><button class="mini" data-act="tsub-new" data-id="${t.id}">+ Subtarea</button><button class="mini" data-act="tarea-edit" data-id="${t.id}">Editar</button><button class="mini danger" data-act="tarea-del" data-id="${t.id}">x</button></div></div>`;
 }
 
 function viewPlan() {
   const filt = t => (!S.tcat || (S.tcat === '_none' ? !t.categoriaId : t.categoriaId === S.tcat)) && (!S.tprio || t.prioridad === S.tprio);
-  const all = live('Tareas').filter(filt);
+  const all = live('Tareas').filter(t => !t.padreId).filter(filt);
   const pend = all.filter(t => t.estado !== 'hecha').sort(cmpTarea);
   const done = all.filter(t => t.estado === 'hecha').sort((a, b) => (b.fechaHecha || '').localeCompare(a.fechaHecha || '')).slice(0, 50);
   const secs = [['atrasada', 'Atrasadas'], ['hoy', 'Hoy'], ['proxima', 'Próximas'], ['sinfecha', 'Sin fecha']];
@@ -595,7 +623,7 @@ VIEWS.config = () => `<div>${backBtn('mas')}</div><h1>Configuración</h1>
   <div class="mut small">Comuna: ${esc(cfg('comuna'))} · aviso sin precio: ${cfg('diasSinActualizar')} días · margen sobre mínimo: ${cfg('margenMinimo')}% · bajo promedio: ${cfg('bajoPromedio')}% · mín. observaciones: ${cfg('minObservaciones')} · silenciar alertas: ${cfg('diasSilencio')} días</div>
   <button class="ghost" style="margin-top:8px" data-act="cfg-edit">Editar reglas</button></div>
   <div class="card"><h3>Sincronización con Google Sheets</h3>
-  <div class="mut small">${META.url ? 'Configurada. ' + (META.lastSync ? 'Última: ' + new Date(META.lastSync).toLocaleString('es-CL') : 'Aún sin sincronizar.') : 'No configurada.'}</div>
+  <div class="mut small">${META.url ? 'Configurada. ' + (META.lastSync ? 'Última: ' + new Date(META.lastSync).toLocaleString('es-CL') : 'Aún sin sincronizar.') : 'No configurada. Toca "Configurar" para pegar la dirección del script de Google y la clave.'}</div>
   <div class="row wrap" style="margin-top:8px"><button class="ghost" data-act="sync-cfg">Configurar</button><button class="primary" data-act="sync-now">Sincronizar ahora</button></div></div>
   <div class="card"><h3>Respaldo</h3><div class="row wrap" style="margin-top:8px"><button class="ghost" data-act="export">Exportar JSON</button><button class="ghost" data-act="import">Importar JSON</button></div>
   <input type="file" id="impfile" accept="application/json" hidden></div>`;
@@ -783,7 +811,7 @@ ACT['cat-del'] = id => {
     v => { prods.forEach(p => save('Productos', { ...p, categoriaId: v.dest })); remove('Categorias', id); }, 'Mover y eliminar');
 };
 
-/* Listas */
+/* Listas de compras */
 ACT['list-new'] = () => formModal('Nueva lista', [{ k: 'nombre', label: 'Nombre', req: 1, ph: 'Ej: Aseo de noviembre' }], {},
   v => { const l = { id: uid(), categoriaId: '', estado: 'activa', eliminado: 0, ...v }; save('Listas', l); S.view = 'lista'; S.param = l.id; });
 ACT['list-del'] = id => {
@@ -792,14 +820,75 @@ ACT['list-del'] = id => {
 };
 ACT['list-add'] = id => {
   const ya = new Set(live('ListaItems').filter(i => i.listaId === id).map(i => i.productoId));
-  const opts = live('Productos').filter(p => p.estado === 'vigilando' && !ya.has(p.id)).sort((a, b) => a.nombre.localeCompare(b.nombre))
-    .map(p => { const b = bestOffer(p.id); return [p.id, `${p.nombre}${b ? ' (' + money(b.c.best) + ')' : ''}`]; });
-  if (!opts.length) return alert('No hay más productos vigilados para agregar.');
-  formModal('Agregar a la lista', [{ k: 'ids', label: 'Productos', type: 'multi', opts }], {},
-    v => { v.ids.forEach(pid => save('ListaItems', { id: uid(), listaId: id, productoId: pid, cantidad: (rec('Productos', pid).cantidad || 1), comprado: 0, tiendaId: '', eliminado: 0 })); }, 'Agregar');
+  const prods = live('Productos').filter(p => p.estado === 'vigilando' && !ya.has(p.id)).sort((a, b) => a.nombre.localeCompare(b.nombre));
+  const extra = [];
+  const catOpts = [['', 'Todas las categorías']];
+  topCats().forEach(t => { catOpts.push([t.id, t.nombre]); kidsOf(t.id).forEach(k => catOpts.push([k.id, '   ' + k.nombre])); });
+  const prodRows = prods.map(p => {
+    const b = bestOffer(p.id), par = (rec('Categorias', p.categoriaId) || {}).padreId || '';
+    return `<label class="inl" data-p data-n="${esc((p.nombre + ' ' + (p.especificacion || '')).toLowerCase())}" data-c="${esc(p.categoriaId)}" data-par="${esc(par)}"><input type="checkbox" value="${esc(p.id)}"> <span>${esc(p.nombre)}${b ? ` <span class="mut small">${money(b.c.best)}</span>` : ''}</span></label>`;
+  }).join('');
+  const d = document.createElement('dialog');
+  d.innerHTML = `<form method="dialog" novalidate><h2>Agregar a la lista</h2>
+    <input id="lq" type="search" placeholder="Buscar producto" autocomplete="off">
+    <select id="lcat" style="margin-top:8px">${catOpts.map(o => opt(o, '')).join('')}</select>
+    <div id="lprods" style="margin-top:8px;max-height:34vh;overflow:auto">${prodRows || '<div class="mut small" style="padding:8px 0">No hay productos en búsqueda para agregar.</div>'}</div>
+    <div id="lnone" class="mut small" style="display:none;padding:8px 0">Ningún producto coincide con el filtro.</div>
+    <label>Producto aparte (no está en Productos)</label>
+    <div class="row"><input id="lx" placeholder="Ej: pan, bolsas de basura" autocomplete="off"><button type="button" class="ghost" id="lxadd">Añadir</button></div>
+    <div id="lextra"></div>
+    <div class="row end"><button type="button" class="ghost" data-x>Cancelar</button><button class="primary" id="lok">Agregar</button></div></form>`;
+  document.body.append(d); d.showModal();
+  const q = s => $(s, d);
+  const refresh = () => {
+    const n = d.querySelectorAll('#lprods input:checked').length + extra.length;
+    q('#lok').textContent = n ? `Agregar (${n})` : 'Agregar';
+  };
+  const apply = () => {
+    const t = q('#lq').value.trim().toLowerCase(), c = q('#lcat').value;
+    let vis = 0;
+    d.querySelectorAll('[data-p]').forEach(el => {
+      const ok = (!t || el.dataset.n.includes(t)) && (!c || el.dataset.c === c || el.dataset.par === c);
+      el.style.display = ok ? '' : 'none';
+      if (ok) vis++;
+    });
+    q('#lnone').style.display = (prods.length && !vis) ? '' : 'none';
+  };
+  const drawExtra = () => {
+    q('#lextra').innerHTML = extra.map((x, k) => `<span class="pill">${esc(x)} <a data-rm="${k}" style="cursor:pointer">✕</a></span>`).join('');
+    refresh();
+  };
+  const addExtra = () => {
+    const el = q('#lx'), t = el.value.trim();
+    if (!t) return;
+    extra.push(t); el.value = ''; drawExtra(); el.focus();
+  };
+  q('#lq').addEventListener('input', apply);
+  q('#lq').addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+  q('#lcat').addEventListener('change', apply);
+  q('#lprods').addEventListener('change', refresh);
+  q('#lextra').addEventListener('click', e => { const k = e.target.dataset.rm; if (k != null) { extra.splice(+k, 1); drawExtra(); } });
+  q('#lxadd').onclick = addExtra;
+  q('#lx').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addExtra(); } });
+  q('[data-x]').onclick = () => d.close();
+  d.addEventListener('close', () => d.remove());
+  $('form', d).onsubmit = ev => {
+    ev.preventDefault();
+    const pending = q('#lx').value.trim();
+    if (pending) extra.push(pending); // si quedó algo escrito sin tocar "Añadir", se incluye
+    const ids = [...d.querySelectorAll('#lprods input:checked')].map(x => x.value);
+    if (!ids.length && !extra.length) { alert('Elige al menos un producto o escribe uno aparte.'); return; }
+    ids.forEach(pid => save('ListaItems', { id: uid(), listaId: id, productoId: pid, nombre: '', cantidad: (rec('Productos', pid).cantidad || 1), comprado: 0, tiendaId: '', eliminado: 0 }));
+    extra.forEach(txt => save('ListaItems', { id: uid(), listaId: id, productoId: '', nombre: txt, cantidad: 1, comprado: 0, tiendaId: '', eliminado: 0 }));
+    d.close(); render();
+  };
 };
 ACT['item-toggle'] = (id, el) => { const i = rec('ListaItems', id); i.comprado = el.checked ? 1 : 0; save('ListaItems', i); render(); };
 ACT['item-del'] = id => { remove('ListaItems', id); render(); };
+ACT['item-edit'] = id => {
+  const i = rec('ListaItems', id);
+  formModal('Editar producto aparte', nonneg([{ k: 'nombre', label: 'Nombre', req: 1 }, { k: 'cantidad', label: 'Cantidad', type: 'num', req: 1 }]), i, v => { save('ListaItems', { ...i, ...v }); });
+};
 ACT['item-store'] = id => {
   const i = rec('ListaItems', id);
   const offs = offersOf(i.productoId).filter(o => o.price && o.price.disponible && o.tienda);
@@ -818,20 +907,37 @@ ACT['tarea-open'] = () => { S.ttab = 'plan'; go('tareas'); };
 ACT['rapida-add'] = () => {
   const el = $('#rq'), texto = el ? el.value.trim() : '';
   if (!texto) return;
-  save('Rapidas', { id: uid(), texto, hecho: 0, orden: Date.now(), eliminado: 0 });
+  save('Rapidas', { id: uid(), texto, hecho: 0, orden: Date.now(), padreId: '', eliminado: 0 });
   render();
   const n = $('#rq'); if (n) n.focus();
 };
-ACT['rapida-toggle'] = (id, el) => { const r = rec('Rapidas', id); r.hecho = el.checked ? 1 : 0; save('Rapidas', r); render(); };
+ACT['rapida-toggle'] = (id, el) => {
+  const r = rec('Rapidas', id);
+  r.hecho = el.checked ? 1 : 0; save('Rapidas', r);
+  // al marcar una tarea principal, sus subtareas pendientes también quedan hechas
+  if (el.checked && !r.padreId) live('Rapidas').filter(x => x.padreId === id && !x.hecho).forEach(x => { x.hecho = 1; save('Rapidas', x); });
+  render();
+};
 ACT['rapida-edit'] = id => {
   const r = rec('Rapidas', id);
   formModal('Editar', [{ k: 'texto', label: 'Texto', req: 1 }], r, v => { save('Rapidas', { ...r, ...v }); });
 };
-ACT['rapida-del'] = id => { remove('Rapidas', id); render(); };
+ACT['rsub-new'] = pid => formModal('Agregar subtareas', [{ k: 'lineas', label: 'Subtareas (una por línea)', type: 'area', req: 1, hint: 'Puedes escribir varias, una en cada línea.' }], {}, v => {
+  const base = Date.now();
+  v.lineas.split(/\r?\n/).map(x => x.trim()).filter(Boolean).forEach((txt, i) =>
+    save('Rapidas', { id: uid(), texto: txt, hecho: 0, orden: base + i, padreId: pid, eliminado: 0 }));
+}, 'Agregar');
+ACT['rapida-del'] = id => {
+  const subs = live('Rapidas').filter(x => x.padreId === id);
+  if (subs.length && !confirm(`Se borrarán también sus ${subs.length} subtarea(s). ¿Continuar?`)) return;
+  subs.forEach(s => remove('Rapidas', s.id)); remove('Rapidas', id); render();
+};
 ACT['rapida-clean'] = () => {
-  const hechas = live('Rapidas').filter(r => r.hecho);
-  if (!hechas.length || !confirm(`¿Borrar ${hechas.length} elemento(s) hecho(s)?`)) return;
-  hechas.forEach(r => remove('Rapidas', r.id)); render();
+  const all = live('Rapidas');
+  const topDone = new Set(all.filter(r => !r.padreId && r.hecho).map(r => r.id));
+  const borrar = all.filter(r => r.hecho || (r.padreId && topDone.has(r.padreId)));
+  if (!borrar.length || !confirm(`¿Borrar ${borrar.length} elemento(s) hecho(s)?`)) return;
+  borrar.forEach(r => remove('Rapidas', r.id)); render();
 };
 
 /* Tareas planificadas */
@@ -844,10 +950,19 @@ const tareaFields = () => [
 ];
 ACT['tarea-new'] = () => formModal('Nueva tarea', tareaFields(),
   { categoriaId: S.tcat && S.tcat !== '_none' ? S.tcat : '', prioridad: 'media', fechaLimite: '' },
-  v => { save('Tareas', { id: uid(), estado: 'pendiente', fechaHecha: '', eliminado: 0, ...v }); });
+  v => { save('Tareas', { id: uid(), estado: 'pendiente', fechaHecha: '', padreId: '', eliminado: 0, ...v }); });
 ACT['tarea-edit'] = id => {
   const t = rec('Tareas', id);
   formModal('Editar tarea', tareaFields(), t, v => { save('Tareas', { ...t, ...v }); });
+};
+ACT['tsub-new'] = pid => formModal('Agregar subtareas', [{ k: 'lineas', label: 'Subtareas (una por línea)', type: 'area', req: 1, hint: 'Puedes escribir varias, una en cada línea.' }], {}, v => {
+  const base = Date.now().toString(36);
+  v.lineas.split(/\r?\n/).map(x => x.trim()).filter(Boolean).forEach((txt, i) =>
+    save('Tareas', { id: base + String(i).padStart(2, '0') + Math.random().toString(36).slice(2, 4), titulo: txt, notas: '', categoriaId: '', prioridad: '', fechaLimite: '', estado: 'pendiente', fechaHecha: '', padreId: pid, eliminado: 0 }));
+}, 'Agregar');
+ACT['tsub-edit'] = id => {
+  const s = rec('Tareas', id);
+  formModal('Editar subtarea', [{ k: 'titulo', label: 'Subtarea', req: 1 }], s, v => { save('Tareas', { ...s, ...v }); });
 };
 ACT['tarea-cat'] = id => {
   const t = rec('Tareas', id);
@@ -865,11 +980,17 @@ ACT['tarea-toggle'] = (id, el) => {
   const t = rec('Tareas', id);
   t.estado = el.checked ? 'hecha' : 'pendiente';
   t.fechaHecha = el.checked ? today() : '';
-  save('Tareas', t); render();
+  save('Tareas', t);
+  // al marcar una tarea principal, sus subtareas pendientes también quedan hechas
+  if (el.checked && !t.padreId) live('Tareas').filter(x => x.padreId === id && x.estado !== 'hecha').forEach(x => { x.estado = 'hecha'; x.fechaHecha = today(); save('Tareas', x); });
+  render();
 };
 ACT['tarea-del'] = id => {
   const t = rec('Tareas', id);
-  if (confirm(`¿Eliminar la tarea "${t.titulo}"?`)) { remove('Tareas', id); render(); }
+  const subs = live('Tareas').filter(x => x.padreId === id);
+  const msg = subs.length ? `¿Eliminar "${t.titulo}" y sus ${subs.length} subtarea(s)?` : `¿Eliminar "${t.titulo}"?`;
+  if (!confirm(msg)) return;
+  subs.forEach(s => remove('Tareas', s.id)); remove('Tareas', id); render();
 };
 
 /* Categorías de tareas */
@@ -913,9 +1034,16 @@ ACT['cfg-edit'] = () => formModal('Reglas de precios y alertas', nonneg([
 ]), { comuna: cfg('comuna'), diasSinActualizar: cfg('diasSinActualizar'), margenMinimo: cfg('margenMinimo'), bajoPromedio: cfg('bajoPromedio'), minObservaciones: cfg('minObservaciones'), diasSilencio: cfg('diasSilencio') },
   v => { Object.entries(v).forEach(([k, x]) => { if (x !== null && x !== '') setCfg(k, x); }); });
 ACT['sync-cfg'] = () => formModal('Sincronización', [
-  { k: 'url', label: 'URL de la aplicación web (Apps Script)', type: 'url', ph: 'https://script.google.com/macros/s/.../exec' },
-  { k: 'token', label: 'Clave (la misma que pusiste en el script)' }
-], { url: META.url, token: META.token }, v => { META.url = v.url; META.token = v.token; persistMeta(); sync(); }, 'Guardar y sincronizar');
+  { k: 'url', label: 'Dirección del script de Google (termina en /exec)', type: 'url', req: 1, ph: 'https://script.google.com/macros/s/.../exec',
+    hint: 'No es la dirección de esta app. Se copia en Apps Script: Implementar > Administrar implementaciones > URL de la aplicación web.' },
+  { k: 'token', label: 'Clave (la misma que pusiste como TOKEN en el script)', req: 1 }
+], { url: META.url, token: META.token }, v => {
+  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(v.url)) {
+    alert('Esa dirección no es la del script de Google. Debe empezar con https://script.google.com/ y terminar en /exec.');
+    return false;
+  }
+  META.url = v.url; META.token = v.token; persistMeta(); sync();
+}, 'Guardar y sincronizar');
 ACT.export = () => {
   const blob = new Blob([JSON.stringify(DB, null, 1)], { type: 'application/json' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `compras-respaldo-${today()}.json`; a.click();
