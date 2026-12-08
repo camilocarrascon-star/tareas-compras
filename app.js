@@ -132,9 +132,11 @@ function offersOf(prodId) {
     return (a.c ? a.c.best : 1e12) - (b.c ? b.c.best : 1e12);
   });
 }
-const bestOffer = prodId => offersOf(prodId).find(o => o.price && o.price.disponible);
+// Un precio "por verificar" (por ejemplo, una variación brusca importada) no compite ni entra a las estadísticas hasta que lo confirmes.
+const verified = p => p && p.estadoRevision !== 'porVerificar';
+const bestOffer = prodId => offersOf(prodId).find(o => o.price && o.price.disponible && verified(o.price));
 function stats(prodId) {
-  const obs = live('Precios').filter(p => p.productoId === prodId && p.disponible);
+  const obs = live('Precios').filter(p => p.productoId === prodId && p.disponible && verified(p));
   const tot = obs.map(p => ({ f: p.fecha, v: costs(p).best })).sort((a, b) => a.f.localeCompare(b.f));
   const vals = tot.map(x => x.v);
   const lim = new Date(); lim.setDate(lim.getDate() - 30);
@@ -244,7 +246,7 @@ function fieldHtml(f, vals) {
     if (f.keep && v !== '' && !opts.some(known)) opts = [...opts, [v, v]];
     ctl = `<select name="${f.k}" ${f.req ? 'required' : ''}>${opts.map(o => o.g ? `<optgroup label="${esc(o.g)}">${o.items.map(i => opt(i, v)).join('')}</optgroup>` : opt(o, v)).join('')}</select>`;
   } else if (f.type === 'area') {
-    ctl = `<textarea name="${f.k}" rows="3">${esc(v)}</textarea>`;
+    ctl = `<textarea name="${f.k}" rows="${f.rows || 3}"${f.mono ? ' style="font-family:monospace;font-size:12px" spellcheck="false" autocapitalize="none" autocorrect="off"' : ''}>${esc(v)}</textarea>`;
   } else if (f.type === 'multi') {
     const sel = (Array.isArray(v) ? v : String(v).split(',')).filter(Boolean).map(String);
     const one = o => `<label class="inl"><input type="checkbox" name="${f.k}" value="${esc(o[0])}" ${sel.includes(String(o[0])) ? 'checked' : ''}> ${esc(o[1])}</label>`;
@@ -411,6 +413,7 @@ function offerCard(o, cat) {
   const hist = priceObs(l.id).slice().reverse();
   return `<div class="card">${head}
     <div class="row between" style="margin-top:6px"><div><span class="price">${money(p.precioContado)}</span> ${p.precioNormal && p.precioNormal > p.precioContado ? `<span class="mut small"><s>${money(p.precioNormal)}</s></span>` : ''}</div>${p.disponible ? '' : pill('Sin stock', 'bad')}</div>
+    ${verified(p) ? '' : `<div class="warnbox">Precio por verificar (no compite por mejor tienda). ${p.evidencia ? 'Evidencia: ' + esc(p.evidencia) : ''}<div class="row wrap" style="margin-top:6px"><button class="mini" data-act="price-ok" data-id="${p.id}">Confirmar precio</button></div></div>`}
     ${p.cuotasN ? `<div class="small">${p.cuotasN} cuotas de ${money(p.cuotaValor)} ${p.sinInteres ? '(sin interés)' : '(con interés)'}</div>` : ''}
     ${c.interes ? `<div class="warnbox">Total en cuotas: ${money(c.cuotasTotal)}, ${money(c.cuotasTotal - c.contado)} más que al contado.</div>` : ''}
     <div class="small mut">Envío a ${esc(cfg('comuna'))}: ${c.free ? 'gratis' : (p.envio == null ? 'por cotizar' : money(p.envio))}${c.umbral && !c.free ? ` (gratis desde ${money(c.umbral)})` : ''}${p.retiroDisponible ? ' · retiro en tienda disponible' : ''}${p.otrosCostos ? ` · otros: ${money(p.otrosCostos)} ${esc(p.otrosDetalle)}` : ''}${p.plazoEntrega ? ' · entrega ' + esc(p.plazoEntrega) : ''}</div>
@@ -635,6 +638,9 @@ VIEWS.config = () => `<div>${backBtn('mas')}</div><h1>Configuración</h1>
   <div class="mut small" id="ver">Versión de la app: ...</div>
   <div class="mut small">La app busca sola la versión nueva cada vez que la abres. Si algo se ve desactualizado, usa el botón.</div>
   <button class="ghost" style="margin-top:8px" data-act="app-update">Forzar actualización</button></div>
+  <div class="card"><h3>Importar datos de Claude</h3>
+  <div class="mut small">Pega el bloque JSON que Claude te entrega en el chat con tiendas, links y precios leídos. Se revisa antes de guardar y viaja al Sheet con la sincronización normal.</div>
+  <button class="ghost" style="margin-top:8px" data-act="import-claude">Pegar datos</button></div>
   <div class="card"><h3>Respaldo</h3><div class="row wrap" style="margin-top:8px"><button class="ghost" data-act="export">Exportar JSON</button><button class="ghost" data-act="import">Importar JSON</button></div>
   <input type="file" id="impfile" accept="application/json" hidden></div>`;
 
@@ -1082,6 +1088,121 @@ ACT.export = () => {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `compras-respaldo-${today()}.json`; a.click();
 };
 ACT.import = () => $('#impfile').click();
+
+/* ---------- Importar datos de Claude (tiendas, links y precios leídos en el chat) ----------
+   Formato (ver documento "formato-importacion-datos"):
+   { "tiendas": [{ nombre, sitioWeb, tipo, envioPenalolen, envioGratisDesde, retiroDisponible, plazoEntrega, notas }],
+     "links":   [{ producto, tienda, url, variante, contenidoPack, unidadPack,
+                   precio: { fecha, precioContado, precioNormal, disponible, envio, envioGratisDesde, retiroDisponible,
+                             otrosCostos, otrosDetalle, plazoEntrega, evidencia, metodo } }] }
+   Reglas: el producto debe existir en Productos; un precio exige fecha y evidencia (nunca se inventa);
+   una variación mayor a 40% contra el precio anterior entra como "por verificar"; sin precio, el link queda "por verificar". */
+const norm = s => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+const numOr = v => (v === '' || v == null || isNaN(Number(v))) ? null : Number(v);
+const flag = (v, d) => (v == null || v === '') ? d : ((v === true || v === 1 || v === '1' || norm(v) === 'si') ? 1 : 0);
+const urlKey = u => String(u || '').trim().replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+const VAR_MAX = 0.4;
+
+function planImport(raw) {
+  const plan = { tiendas: [], links: [], precios: [], errores: [], avisos: [], conPrecioNuevo: 0, porVerificar: 0 };
+  let d;
+  try { d = JSON.parse(String(raw).trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()); } catch { plan.fatal = 'El texto no es un JSON válido.'; return plan; }
+  if (!d || typeof d !== 'object' || Array.isArray(d)) { plan.fatal = 'El JSON debe ser un objeto con "tiendas" y/o "links".'; return plan; }
+  if (d.tiendas !== undefined && !Array.isArray(d.tiendas) || d.links !== undefined && !Array.isArray(d.links)) { plan.fatal = '"tiendas" y "links" deben ser listas.'; return plan; }
+
+  const tiendas = new Map(live('Tiendas').map(t => [norm(t.nombre), t]));
+  (d.tiendas || []).forEach((x, i) => {
+    const nombre = String((x && x.nombre) || '').trim();
+    if (!nombre) { plan.errores.push(`Tienda ${i + 1}: falta el nombre.`); return; }
+    if (tiendas.has(norm(nombre))) { plan.avisos.push(`Tienda "${nombre}" ya existía, se usa la que tienes.`); return; }
+    const t = { id: uid(), nombre, tipo: TIPOS_TIENDA.some(o => o[0] === x.tipo) ? x.tipo : 'otra', sitioWeb: String(x.sitioWeb || ''),
+      envioPenalolen: numOr(x.envioPenalolen), envioGratisDesde: numOr(x.envioGratisDesde), retiroDisponible: flag(x.retiroDisponible, 0),
+      plazoEntrega: String(x.plazoEntrega || ''), notas: String(x.notas || ''), categorias: '', eliminado: 0 };
+    tiendas.set(norm(nombre), t); plan.tiendas.push(t);
+  });
+
+  const prods = new Map(live('Productos').map(p => [norm(p.nombre), p]));
+  const linksNuevos = new Map(); // productoId|url -> link creado en este lote
+  const ultimo = new Map();       // linkId -> último precio verificado (existente o del lote)
+  const vistos = new Set();       // linkId|fecha|precio, para no duplicar
+  (d.links || []).forEach((x, i) => {
+    const et = `Link ${i + 1}${x && x.url ? ' (' + String(x.url).slice(0, 60) + ')' : ''}`;
+    if (!x || typeof x !== 'object') { plan.errores.push(`${et}: formato inválido.`); return; }
+    const prod = prods.get(norm(x.producto));
+    if (!prod) { plan.errores.push(`${et}: el producto "${x.producto || ''}" no existe en Productos (créalo primero).`); return; }
+    const tienda = tiendas.get(norm(x.tienda));
+    if (!tienda) { plan.errores.push(`${et}: la tienda "${x.tienda || ''}" no existe (agrégala en "tiendas" o en la app).`); return; }
+    const url = String(x.url || '').trim();
+    if (!/^https?:\/\/\S+$/i.test(url)) { plan.errores.push(`${et}: el link debe empezar con http:// o https://.`); return; }
+
+    // Precio (opcional), validado antes de decidir el estado del link.
+    let precio = null, errPrecio = false;
+    if (x.precio != null) {
+      const p = x.precio, c = Number(p.precioContado);
+      if (!Number.isInteger(c) || c <= 0) { plan.errores.push(`${et}: precioContado debe ser un entero mayor a 0 (sin decimales).`); errPrecio = true; }
+      else if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p.fecha || '')) || isNaN(new Date(p.fecha))) { plan.errores.push(`${et}: falta la fecha de lectura (AAAA-MM-DD).`); errPrecio = true; }
+      else if (p.fecha > today()) { plan.errores.push(`${et}: la fecha de lectura está en el futuro.`); errPrecio = true; }
+      else if (!String(p.evidencia || '').trim()) { plan.errores.push(`${et}: falta la evidencia (fragmento de texto leído). Sin evidencia no se guarda el precio.`); errPrecio = true; }
+      else precio = p;
+    }
+
+    const llave = prod.id + '|' + urlKey(url);
+    let link = live('Links').find(l => l.productoId === prod.id && urlKey(l.url) === urlKey(url)) || linksNuevos.get(llave);
+    let esNuevo = false;
+    if (!link) {
+      const u = UNIDADES.some(o => o[0] === x.unidadPack) ? x.unidadPack : '';
+      link = { id: uid(), productoId: prod.id, tiendaId: tienda.id, url, variante: String(x.variante || ''), contenidoPack: numOr(x.contenidoPack),
+        unidadPack: u, estadoLink: precio ? 'ok' : 'porVerificar', eliminado: 0 };
+      linksNuevos.set(llave, link); plan.links.push(link); esNuevo = true;
+      if (!precio) plan.avisos.push(`${et}: queda "por verificar" (sin precio leído).`);
+    }
+    if (!precio) return;
+
+    const key = `${link.id}|${precio.fecha}|${precio.precioContado}`;
+    const dup = vistos.has(key) || (!esNuevo && priceObs(link.id).some(o => o.fecha === precio.fecha && +o.precioContado === +precio.precioContado));
+    if (dup) { plan.avisos.push(`${et}: ya existe un precio igual en esa fecha, se omite.`); return; }
+    vistos.add(key);
+
+    const prev = ultimo.has(link.id) ? ultimo.get(link.id) : (() => { const o = priceObs(link.id).filter(verified); return o[o.length - 1]; })();
+    const t = tienda;
+    const v = { fecha: precio.fecha, precioContado: +precio.precioContado, precioNormal: numOr(precio.precioNormal), cuotasN: null, cuotaValor: null, sinInteres: 0,
+      envio: precio.envio !== undefined ? numOr(precio.envio) : t.envioPenalolen,
+      envioGratisDesde: precio.envioGratisDesde !== undefined ? numOr(precio.envioGratisDesde) : t.envioGratisDesde,
+      retiroDisponible: precio.retiroDisponible !== undefined ? flag(precio.retiroDisponible, 0) : (t.retiroDisponible ? 1 : 0),
+      otrosCostos: numOr(precio.otrosCostos), otrosDetalle: String(precio.otrosDetalle || ''), plazoEntrega: String(precio.plazoEntrega || t.plazoEntrega || ''),
+      disponible: flag(precio.disponible, 1) };
+    const obs = makePrice(link, v);
+    obs.evidencia = String(precio.evidencia).trim().slice(0, 500);
+    obs.metodo = String(precio.metodo || 'claude-chat').slice(0, 40);
+    if (prev && prev.precioContado > 0 && Math.abs(obs.precioContado - prev.precioContado) / prev.precioContado > VAR_MAX) {
+      obs.estadoRevision = 'porVerificar'; plan.porVerificar++;
+      plan.avisos.push(`${et}: el precio cambió más de ${VAR_MAX * 100}% (${money(prev.precioContado)} a ${money(obs.precioContado)}), entra "por verificar".`);
+    } else ultimo.set(link.id, obs);
+    plan.precios.push(obs);
+    if (!esNuevo) plan.conPrecioNuevo++;
+  });
+  return plan;
+}
+function applyImport(plan) {
+  plan.tiendas.forEach(t => save('Tiendas', t));
+  plan.links.forEach(l => save('Links', l));
+  plan.precios.forEach(p => save('Precios', p));
+}
+ACT['import-claude'] = () => {
+  formModal('Importar datos de Claude', [{ k: 'json', label: 'Pega aquí el JSON', type: 'area', rows: 10, mono: true, req: true }], {}, v => {
+    const plan = planImport(v.json);
+    if (plan.fatal) { alert(plan.fatal); return false; }
+    if (!plan.tiendas.length && !plan.links.length && !plan.precios.length) {
+      alert('No hay nada para importar.' + (plan.errores.length ? '\n\n' + plan.errores.slice(0, 8).join('\n') : '')); return false;
+    }
+    const lista = (t, a) => a.length ? `\n\n${t}:\n- ` + a.slice(0, 8).join('\n- ') + (a.length > 8 ? `\n(y ${a.length - 8} más)` : '') : '';
+    const msg = `Se va a guardar:\n- Tiendas nuevas: ${plan.tiendas.length}\n- Links nuevos: ${plan.links.length}\n- Precios nuevos: ${plan.precios.length} (${plan.porVerificar} por verificar)` +
+      lista('Omitidos por error', plan.errores) + lista('Avisos', plan.avisos) + '\n\n¿Continuar?';
+    if (!confirm(msg)) return false;
+    applyImport(plan);
+  }, 'Revisar y guardar');
+};
+ACT['price-ok'] = id => { const p = rec('Precios', id); if (p) { p.estadoRevision = 'ok'; save('Precios', p); render(); } };
 
 /* ---------- Sincronización ---------- */
 const strip = (t, r) => { const o = {}; SCHEMA[t].forEach(([c]) => o[c] = r[c] ?? ''); return o; };
