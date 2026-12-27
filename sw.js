@@ -1,4 +1,4 @@
-const VERSION = 8;
+const VERSION = 9;
 const CACHE = 'compras-v' + VERSION;
 const ASSETS = ['./', 'index.html', 'styles.css', 'schema.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-180.png', 'icons/icon-512.png'];
 
