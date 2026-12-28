@@ -62,3 +62,4 @@ a.btn{display:block;text-align:center;text-decoration:none;border:1px solid var(
 .card a.btn.primary{background:var(--brand);color:var(--brand-ink);font-weight:600}
 .card a.btn.ghost{color:var(--brand)}
 .pend{border-left-width:6px}.pend .pill{display:inline-block}
+.marca{display:flex;align-items:center;gap:9px}.marca img{border-radius:9px;display:block}
